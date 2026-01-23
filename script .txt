@@ -1,0 +1,145 @@
+cat /home/ubuntu/ddos_lab_capture/loop_detect_block.sh 
+
+
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ====== SETTINGS ======
+IFACE="enp0s3"
+INTERVAL=10
+
+CIC_BIN="/home/ubuntu/cicflowmeter_dist/CICFlowMeter-4.0/bin/cfm"
+FLOW_DIR="/home/ubuntu/cic_out"
+PRED_PY="/home/ubuntu/ddos_lab_capture/predict_with_existing_model.py"
+OUT_DIR="/home/ubuntu/ddos_lab_capture"
+WHITELIST="/home/ubuntu/ddos_lab_capture/whitelist.txt"
+
+PF_HOST="172.16.0.1"
+PF_USER="admin"
+SSH_KEY="/home/ubuntu/.ssh/id_ed25519"
+PF_TABLE="ML_BLOCK"
+
+# internal networks (لا نحظرها)
+INTERNAL_CIDRS=("172.16.0.0/16")
+
+LOG="$OUT_DIR/ml_loop.log"
+mkdir -p "$FLOW_DIR" "$OUT_DIR"
+
+# ====== CICFlowMeter native libs (لتفادي UnsatisfiedLinkError) ======
+export JAVA_HOME="/usr/lib/jvm/java-8-openjdk-amd64"
+export PATH="$JAVA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$HOME/CICFlowMeter/jnetpcap/linux/jnetpcap-1.4.r1425:${LD_LIBRARY_PATH:-}"
+export CFM_OPTS="-Djava.library.path=$HOME/CICFlowMeter/jnetpcap/linux/jnetpcap-1.4.r1425"
+
+echo "=== ML loop started $(date) ===" | tee -a "$LOG"
+echo "IFACE=$IFACE INTERVAL=$INTERVAL PF=$PF_USER@$PF_HOST TABLE=$PF_TABLE" | tee -a "$LOG"
+
+while true; do
+  TS="$(date +%F_%H%M%S)"
+  PCAP="$FLOW_DIR/cap_${TS}.pcap"
+
+  echo "[$(date +%T)] capture -> $PCAP" | tee -a "$LOG"
+  # التقط 10 ثواني
+  tshark -i "$IFACE" -a "duration:${INTERVAL}" -w "$PCAP" -q || true
+
+  if [[ ! -s "$PCAP" ]]; then
+    echo "[$(date +%T)] empty pcap, skipping" | tee -a "$LOG"
+    rm -f "$PCAP" 2>/dev/null || true
+    continue
+  fi
+
+  echo "[$(date +%T)] cfm -> Flow.csv" | tee -a "$LOG"
+  "$CIC_BIN" "$PCAP" "$FLOW_DIR" >/dev/null 2>&1 || {
+    echo "[$(date +%T)] CICFlowMeter failed for $PCAP" | tee -a "$LOG"
+    continue
+  }
+
+  echo "[$(date +%T)] predict" | tee -a "$LOG"
+  /opt/ddos_lab/venv/bin/python "$PRED_PY" >>"$LOG" 2>&1 || {
+    echo "[$(date +%T)] predictor failed" | tee -a "$LOG"
+    continue
+  }
+
+  PRED="$(ls -t "$OUT_DIR"/predictions_*.csv | head -n 1)"
+  echo "[$(date +%T)] pred file: $PRED" | tee -a "$LOG"
+
+  # استخرج IPs للهجوم (حسب pred_is_attack_binary=1) + تجاهل internal/whitelist
+  IPS="$(/opt/ddos_lab/venv/bin/python - <<'PY'
+import os, ipaddress, pandas as pd
+pred=os.popen("ls -t /home/ubuntu/ddos_lab_capture/predictions_*.csv | head -n 1").read().strip()
+wl_path="/home/ubuntu/ddos_lab_capture/whitelist.txt"
+internal=[ipaddress.ip_network("172.16.0.0/16")]
+
+def load_wl(path):
+    nets=[]
+    try:
+        for line in open(path,'r'):
+            line=line.strip()
+            if not line or line.startswith("#"): 
+                continue
+            try:
+                if "/" in line: nets.append(ipaddress.ip_network(line, strict=False))
+                else: nets.append(ipaddress.ip_network(line+"/32"))
+            except: 
+                pass
+    except FileNotFoundError:
+        pass
+    return nets
+
+wl=load_wl(wl_path)
+
+df=pd.read_csv(pred)
+if "pred_is_attack_binary" not in df.columns:
+    print(""); raise SystemExit
+
+atk=df[df["pred_is_attack_binary"]==1].copy()
+if atk.empty:
+    print(""); raise SystemExit
+
+def in_any(ip, nets):
+    return any(ip in n for n in nets)
+
+ips=set()
+for _,r in atk.iterrows():
+    s=str(r.get("Src IP","")).strip()
+    d=str(r.get("Dst IP","")).strip()
+    if not s or not d: 
+        continue
+    try:
+        sip=ipaddress.ip_address(s); dip=ipaddress.ip_address(d)
+    except:
+        continue
+
+    # اختار الـ external IP: إذا Src داخلي -> اعتبر Dst خارجي، غير هيك Src هو الخارجي
+    if in_any(sip, internal) and not in_any(dip, internal):
+        cand=dip
+    else:
+        cand=sip
+
+    # لا تحظر internal ولا whitelist
+    if in_any(cand, internal): 
+        continue
+    if in_any(cand, wl):
+        continue
+
+    ips.add(str(cand))
+
+print("\n".join(sorted(ips)))
+PY
+)"
+
+  if [[ -z "${IPS// }" ]]; then
+    echo "[$(date +%T)] no block action" | tee -a "$LOG"
+    continue
+  fi
+
+  echo "[$(date +%T)] BLOCK candidates:" | tee -a "$LOG"
+  echo "$IPS" | tee -a "$LOG"
+
+  while read -r ip; do
+    [[ -z "$ip" ]] && continue
+    echo "[$(date +%T)] pfSense add to table $PF_TABLE: $ip" | tee -a "$LOG"
+    ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=5 \
+      "$PF_USER@$PF_HOST" "/sbin/pfctl -t $PF_TABLE -T add $ip" | tee -a "$LOG" || true
+  done <<< "$IPS"
+done
