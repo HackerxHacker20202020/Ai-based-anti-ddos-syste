@@ -1,0 +1,174 @@
+cat  /home/ubuntu/ddos_lab_capture/predict_with_existing_model.py
+import os, glob
+import pandas as pd
+import numpy as np
+import joblib
+
+FLOW_DIR   = "/home/ubuntu/cic_out"
+MODEL_PATH = "/opt/ddos_lab/model/cic-ddos2019_xgb_classifier_model.joblib"
+OUT_DIR    = "/home/ubuntu/ddos_lab_capture"
+
+# Attack threshold (reduce false positives)
+ATTACK_THRESH = float(os.environ.get("ATTACK_THRESH", "0.80"))
+
+# 18 classes (0..17)
+LABEL_MAP = {
+  0:"Benign", 1:"DrDoS_DNS", 2:"DrDoS_LDAP", 3:"DrDoS_MSSQL", 4:"DrDoS_NTP",
+  5:"DrDoS_NetBIOS", 6:"DrDoS_SNMP", 7:"DrDoS_UDP", 8:"LDAP", 9:"MSSQL",
+  10:"NetBIOS", 11:"Portmap", 12:"Syn", 13:"TFTP", 14:"UDP", 15:"UDP-lag",
+  16:"UDPLag", 17:"WebDDoS"
+}
+
+def newest_flow_csv(flow_dir: str) -> str:
+    files = glob.glob(os.path.join(flow_dir, "*_Flow.csv"))
+    if not files:
+        raise FileNotFoundError(f"No *_Flow.csv found in {flow_dir}")
+    return max(files, key=os.path.getmtime)
+
+def norm(s: str) -> str:
+    return " ".join(str(s).strip().split()).lower()
+
+def build_norm_map(cols):
+    m = {}
+    for c in cols:
+        m[norm(c)] = c
+    return m
+
+def get_col(df, name: str):
+    nm = norm(name)
+    mp = build_norm_map(df.columns)
+    return mp.get(nm)
+
+# Feature-name aliases: model_feature -> possible Flow.csv column names
+ALIASES = {
+    "Total Fwd Packets": ["Total Fwd Packet", "Total Fwd Packets"],
+    "Total Backward Packets": ["Total Bwd packets", "Total Bwd Packets", "Total Backward Packets"],
+    "Fwd Packets Length Total": ["Total Length of Fwd Packet", "Total Length of Fwd Packets", "Fwd Packets Length Total"],
+    "Bwd Packets Length Total": ["Total Length of Bwd Packet", "Total Length of Bwd Packets", "Bwd Packets Length Total"],
+    "Avg Packet Size": ["Average Packet Size", "Avg Packet Size"],
+    "Avg Fwd Segment Size": ["Fwd Segment Size Avg", "Avg Fwd Segment Size"],
+    "Avg Bwd Segment Size": ["Bwd Segment Size Avg", "Avg Bwd Segment Size"],
+    "CWE Flag Count": ["CWR Flag Count", "CWE Flag Count"],
+
+    # Bulk Avg naming differences
+    "Fwd Avg Bytes/Bulk":   ["Fwd Bytes/Bulk Avg", "Fwd Avg Bytes/Bulk"],
+    "Fwd Avg Packets/Bulk": ["Fwd Packet/Bulk Avg", "Fwd Packets/Bulk Avg", "Fwd Avg Packets/Bulk"],
+    "Fwd Avg Bulk Rate":    ["Fwd Bulk Rate Avg", "Fwd Avg Bulk Rate"],
+
+    "Bwd Avg Bytes/Bulk":   ["Bwd Bytes/Bulk Avg", "Bwd Avg Bytes/Bulk"],
+    "Bwd Avg Packets/Bulk": ["Bwd Packet/Bulk Avg", "Bwd Packets/Bulk Avg", "Bwd Avg Packets/Bulk"],
+    "Bwd Avg Bulk Rate":    ["Bwd Bulk Rate Avg", "Bwd Avg Bulk Rate"],
+
+    # Init window bytes naming differences
+    "Init Fwd Win Bytes": ["FWD Init Win Bytes", "Fwd Init Win Bytes", "Init Fwd Win Bytes"],
+    "Init Bwd Win Bytes": ["Bwd Init Win Bytes", "Init Bwd Win Bytes"],
+
+    # Act data packets naming differences
+    "Fwd Act Data Packets": ["Fwd Act Data Pkts", "Fwd Act Data Packets"],
+}
+
+def map_feature_series(df, target_feature: str):
+    # direct match
+    c = get_col(df, target_feature)
+    if c is not None:
+        return pd.to_numeric(df[c], errors="coerce")
+
+    # alias match
+    for alt in ALIASES.get(target_feature, []):
+        c2 = get_col(df, alt)
+        if c2 is not None:
+            return pd.to_numeric(df[c2], errors="coerce")
+
+    # missing -> zeros
+    return pd.Series(np.zeros(len(df), dtype=float), index=df.index)
+
+def main():
+    # allow optional explicit Flow.csv path as argv[1]
+    if len(os.sys.argv) > 1 and os.sys.argv[1].endswith(".csv") and os.path.exists(os.sys.argv[1]):
+        flow_csv = os.sys.argv[1]
+    else:
+        flow_csv = newest_flow_csv(FLOW_DIR)
+
+    base = os.path.basename(flow_csv).replace("_Flow.csv", "")
+    out_path = os.path.join(OUT_DIR, f"predictions_{base}.csv")
+
+    print(f"Using Flow CSV: {flow_csv}")
+    print(f"Model: {MODEL_PATH}")
+    print(f"Attack threshold: {ATTACK_THRESH}")
+
+    df = pd.read_csv(flow_csv)
+    # normalize column spacing only (keep original names but stable matching via norm())
+    df.columns = [" ".join(str(c).strip().split()) for c in df.columns]
+
+    model = joblib.load(MODEL_PATH)
+    feature_cols = list(model.feature_names_in_)
+    print(f"Loaded flows: {len(df)}")
+    print(f"Model expects features: {len(feature_cols)}")
+
+    # Build X in exact expected order
+    X = pd.DataFrame(0.0, index=df.index, columns=feature_cols)
+
+    present = 0
+    for f in feature_cols:
+        s = map_feature_series(df, f)
+        if not (s.eq(0).all() and (get_col(df, f) is None) and (f not in ALIASES)):
+            # counts as "mapped" if it came from a real column; for aliases we still count mapped
+            pass
+        # Determine if mapped from existing column:
+        mapped = (get_col(df, f) is not None) or any(get_col(df, alt) is not None for alt in ALIASES.get(f, []))
+        if mapped:
+            present += 1
+        X[f] = s.fillna(0.0)
+
+    X = X.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    print(f"Present (mapped) features: {present}/{len(feature_cols)}")
+    print(f"Missing (filled with 0): {len(feature_cols) - present}")
+
+    pred_label = model.predict(X)
+
+    pred_conf = None
+    if hasattr(model, "predict_proba"):
+        proba = model.predict_proba(X)
+        if isinstance(proba, np.ndarray) and proba.ndim == 2:
+            pred_conf = proba.max(axis=1)
+
+    # Output: keep identifiers + predictions
+    id_cols = [c for c in ["Flow ID","Src IP","Src Port","Dst IP","Dst Port","Protocol","Timestamp"] if c in df.columns]
+    out = df[id_cols].copy() if id_cols else pd.DataFrame(index=df.index)
+
+    out["pred_label"] = pred_label
+    out["pred_label_name"] = pd.Series(pred_label).map(LABEL_MAP).fillna("Unknown")
+
+    if pred_conf is not None:
+        out["pred_confidence"] = pred_conf
+    else:
+        out["pred_confidence"] = np.nan
+
+    # raw (label!=0) + thresholded decision
+    out["pred_is_attack_raw"] = (out["pred_label"] != 0).astype(int)
+    out["pred_is_attack_binary"] = ((out["pred_label"] != 0) & (out["pred_confidence"] >= ATTACK_THRESH)).astype(int)
+    out["pred_label_name_thresh"] = np.where(out["pred_is_attack_binary"] == 1, out["pred_label_name"], "Benign")
+
+    out.to_csv(out_path, index=False)
+    print(f"Saved: {out_path}")
+
+    print("\nLabel counts (raw):")
+    print(out["pred_label_name"].value_counts())
+
+    print("\nBinary counts (raw label!=0):")
+    print(out["pred_is_attack_raw"].value_counts())
+
+    print(f"\nBinary counts (thresholded >= {ATTACK_THRESH}):")
+    print(out["pred_is_attack_binary"].value_counts())
+
+    # show top attacks by confidence (thresholded)
+    atk = out[out["pred_is_attack_binary"] == 1].copy()
+    if len(atk):
+        show_cols = [c for c in ["pred_label_name","pred_confidence","Src IP","Src Port","Dst IP","Dst Port","Protocol","Flow ID","Timestamp"] if c in out.columns]
+        print("\nTop attacks (thresholded) by confidence:")
+        print(atk.sort_values("pred_confidence", ascending=False).head(15)[show_cols].to_string(index=False))
+    else:
+        print("\nNo attacks passed the threshold (good sign for benign traffic).")
+
+if __name__ == "__main__":
+    main()
