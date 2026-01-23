@@ -1,0 +1,26 @@
+# قواعد DDoS من Snort Community Rules
+# قواعد لكشف هجمات UDP Flood
+alert udp any any -> $HOME_NET any (msg:"GPL ATTACK_RESPONSE id check returned root"; content:"uid=0|28|root|29|"; classtype:bad-unknown; sid:2100498; rev:7;)
+alert udp any any -> $HOME_NET any (msg:"GPL SNMP public access udp"; content:"public"; offset:0; nocase; classtype:attempted-recon; sid:1411; rev:10;)
+
+# قواعد لكشف هجمات SYN Flood
+alert tcp any any -> $HOME_NET any (flags:S; msg:"GPL NETBIOS SMB DCEPRC ORPCThis request flood possible"; flow:to_server; threshold:type both, track by_dst, count 100, seconds 10; classtype:attempted-dos; sid:2000001; rev:1;)
+alert tcp any any -> $HOME_NET any (flags:S; msg:"Possible SYN Flood to web server"; flow:to_server; threshold:type both, track by_dst, count 100, seconds 10; classtype:attempted-dos; sid:2000002; rev:1;)
+
+# قواعد لكشف هجمات ICMP Flood
+alert icmp any any -> $HOME_NET any (msg:"GPL ICMP Flood"; itype:8; threshold:type both, track by_dst, count 100, seconds 2; classtype:attempted-dos; sid:2000003; rev:1;)
+
+# قواعد لكشف هجمات HTTP Flood
+alert tcp any any -> $HOME_NET 80 (msg:"GPL HTTP GET Flood"; flow:to_server, established; content:"GET"; http_method; threshold:type both, track by_dst, count 300, seconds 10; classtype:attempted-dos; sid:2000004; rev:1;)
+
+# قواعد لكشف هجمات DNS Amplification
+alert udp any 53 -> $HOME_NET any (msg:"GPL DNS Amplification Attack"; dsize:>512; threshold:type both, track by_src, count 50, seconds 5; classtype:attempted-dos; sid:2000005; rev:1;)
+
+# قاعدة لكشف هجمات NTP Amplification
+alert udp any 123 -> $HOME_NET any (msg:"GPL NTP Amplification Attack"; dsize:>200; threshold:type both, track by_src, count 10, seconds 5; classtype:attempted-dos; sid:2000006; rev:1;)
+
+# قاعدة لكشف هجمات SSDP Amplification
+alert udp any 1900 -> $HOME_NET any (msg:"GPL SSDP Amplification Attack"; content:"M-SEARCH"; threshold:type both, track by_src, count 20, seconds 5; classtype:attempted-dos; sid:2000007; rev:1;)
+
+# قاعدة لكشف هجمات Slowloris
+alert tcp any any -> $HOME_NET $HTTP_PORTS (msg:"GPL Slowloris Attack"; flow:to_server, established; content:"|0D 0A 0D 0A|"; distance:0; within:4; threshold:type both, track by_dst, count 5, seconds 60; classtype:attempted-dos; sid:2000008; rev:1;)
